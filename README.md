@@ -12,6 +12,26 @@ This proxy can also help **other applications and coding agents** beyond Cursor 
 - ✅ Starts an ngrok tunnel so Cursor can reach the local proxy through a public HTTPS URL.
 - ✅ Provides other compatibility fixes to make DeepSeek models run well in Cursor.
 
+## Fixes in This Fork
+
+This fork adds improvements to prevent streaming disconnects and credit-burning retry storms:
+
+- **SSE Keepalive Heartbeats:** When DeepSeek's thinking phase takes 30-120+ seconds (e.g., 270+ messages with `effort=high`), the proxy now sends SSE keepalive comments (`: keepalive`) every 15 seconds to keep Cursor connected. Without this, Cursor's HTTP client would time out from the silence and disconnect with `[Errno 32] Broken pipe`, triggering a retry loop.
+
+- **Retry Storm Dedup:** If Cursor retries an identical request while one is already in-flight, the proxy returns `429 Too Many Requests` with a `Retry-After` header instead of starting a duplicate upstream call. This prevents burning DeepSeek credits on repeated attempts.
+
+- **BrokenPipe Log Rate-Limiting:** Repeated `client disconnected` warnings are downgraded from `WARNING` to `DEBUG` after the first occurrence in a 2-second window, reducing console noise during retry storms.
+
+**New configuration options:**
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `heartbeat_interval` | `15.0` | Seconds between SSE keepalive heartbeats |
+| `retry_dedup` | `true` | Reject duplicate in-flight requests with 429 |
+| `retry_dedup_max_age` | `300.0` | Seconds before stale in-flight entries auto-clean |
+
+See `docs/fix-streaming-disconnect.md` for details, and `docs/ARCHITECTURE.md` for architecture documentation.
+
 ## Why This Exists
 
 This repository fixes the following Cursor + DeepSeek tool-call error with thinking mode enabled:
