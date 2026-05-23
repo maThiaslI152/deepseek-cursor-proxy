@@ -976,3 +976,32 @@ def prefix_response_content(response_payload: dict[str, Any], prefix: str) -> bo
         message["content"] = prefix + (content if isinstance(content, str) else "")
         return True
     return False
+
+
+def request_fingerprint(payload: dict[str, Any], authorization: str) -> str:
+    """Create a stable fingerprint for deduplicating in-flight requests.
+
+    Hashes the request identity (model, effort, message count, first and
+    last user message content, API key prefix) so that identical retries
+    can be detected and rejected.
+    """
+    model = str(payload.get("model") or "")
+    effort = str(payload.get("reasoning_effort") or "")
+    messages = payload.get("messages")
+    msg_count = len(messages) if isinstance(messages, list) else 0
+    first_user = ""
+    last_user = ""
+    if isinstance(messages, list):
+        for m in messages:
+            if isinstance(m, dict) and m.get("role") == "user":
+                content = m.get("content")
+                if isinstance(content, str):
+                    if not first_user:
+                        first_user = content
+                    last_user = content
+    key_prefix = authorization[:20] if authorization else ""
+    raw = (
+        f"{model}|{effort}|{msg_count}|{key_prefix}"
+        f"|{first_user[:200]}|{last_user[:200]}"
+    )
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
