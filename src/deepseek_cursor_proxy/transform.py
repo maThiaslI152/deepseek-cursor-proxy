@@ -241,28 +241,39 @@ def normalize_message(
     cache_namespace: str,
     repair_reasoning: bool,
     keep_reasoning: bool,
+    scope: str | None = None,
+    pre_normalized: bool = False,
 ) -> tuple[dict[str, Any], bool, bool, dict[str, Any] | None]:
     if not isinstance(message, dict):
         message = {"role": "user", "content": str(message)}
-    normalized = {key: value for key, value in message.items() if key in MESSAGE_FIELDS}
-    role = normalized.get("role") or "user"
-    normalized["role"] = role
+    if pre_normalized:
+        normalized = {key: value for key, value in message.items() if key in MESSAGE_FIELDS}
+        role = normalized.get("role") or "user"
+        normalized["role"] = role
+        if role == "function":
+            normalized["role"] = "tool"
+        if "content" not in normalized:
+            normalized["content"] = ""
+    else:
+        normalized = {key: value for key, value in message.items() if key in MESSAGE_FIELDS}
+        role = normalized.get("role") or "user"
+        normalized["role"] = role
 
-    if role == "function":
-        normalized["role"] = "tool"
+        if role == "function":
+            normalized["role"] = "tool"
 
-    if "content" in normalized:
-        normalized["content"] = extract_text_content(normalized["content"]) or ""
-    elif normalized["role"] in {"assistant", "tool", "system", "user"}:
-        normalized["content"] = ""
-    if normalized["role"] == "assistant" and isinstance(normalized.get("content"), str):
-        normalized["content"] = strip_cursor_thinking_blocks(normalized["content"])
+        if "content" in normalized:
+            normalized["content"] = extract_text_content(normalized["content"]) or ""
+        elif normalized["role"] in {"assistant", "tool", "system", "user"}:
+            normalized["content"] = ""
+        if normalized["role"] == "assistant" and isinstance(normalized.get("content"), str):
+            normalized["content"] = strip_cursor_thinking_blocks(normalized["content"])
 
-    if normalized.get("tool_calls"):
-        normalized["tool_calls"] = [
-            normalize_tool_call(tool_call)
-            for tool_call in normalized.get("tool_calls") or []
-        ]
+        if normalized.get("tool_calls"):
+            normalized["tool_calls"] = [
+                normalize_tool_call(tool_call)
+                for tool_call in normalized.get("tool_calls") or []
+            ]
 
     patched = False
     missing = False
@@ -277,7 +288,11 @@ def normalize_message(
                 needs_reasoning = assistant_needs_reasoning_for_tool_context(
                     normalized, prior_messages
                 )
-                lookup_scope = conversation_scope(prior_messages, cache_namespace)
+                lookup_scope = (
+                    scope
+                    if scope is not None
+                    else conversation_scope(prior_messages, cache_namespace)
+                )
                 lookup_keys = (
                     reasoning_lookup_keys(
                         normalized,
@@ -329,7 +344,11 @@ def normalize_message(
                     "had_reasoning_content": True,
                     "patched": False,
                     "missing": False,
-                    "lookup_scope": conversation_scope(prior_messages, cache_namespace),
+                    "lookup_scope": (
+                        scope
+                        if scope is not None
+                        else conversation_scope(prior_messages, cache_namespace)
+                    ),
                     "message_signature": message_signature(normalized),
                     "tool_call_ids": tool_call_ids(normalized),
                     "lookup_keys": [],
@@ -459,6 +478,7 @@ def normalize_messages(
     cache_namespace: str,
     repair_reasoning: bool,
     keep_reasoning: bool,
+    pre_normalized: bool = False,
 ) -> tuple[list[dict[str, Any]], int, list[int], list[dict[str, Any]]]:
     if not isinstance(messages, list):
         return [], 0, [], []
@@ -466,6 +486,7 @@ def normalize_messages(
     patched_count = 0
     missing_indexes: list[int] = []
     diagnostics: list[dict[str, Any]] = []
+    scope = conversation_scope([], cache_namespace)
     for message in messages:
         normalized, patched, missing, diagnostic = normalize_message(
             message,
@@ -474,8 +495,11 @@ def normalize_messages(
             cache_namespace,
             repair_reasoning,
             keep_reasoning,
+            scope=scope,
+            pre_normalized=pre_normalized,
         )
         normalized_messages.append(normalized)
+        scope = conversation_scope(normalized_messages, cache_namespace)
         if patched:
             patched_count += 1
         if missing:
@@ -834,6 +858,7 @@ def prepare_upstream_request(
             cache_namespace,
             repair_reasoning=thinking_enabled,
             keep_reasoning=not thinking_disabled,
+            pre_normalized=True,
         )
     )
     while missing_indexes and config.missing_reasoning_strategy == "recover":
@@ -858,6 +883,7 @@ def prepare_upstream_request(
             cache_namespace,
             repair_reasoning=thinking_enabled,
             keep_reasoning=not thinking_disabled,
+            pre_normalized=True,
         )
         reasoning_diagnostics.extend(latest_diagnostics)
     active_record_response_scope = conversation_scope(messages, cache_namespace)
