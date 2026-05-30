@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import gzip
 from http.client import HTTPException
@@ -8,6 +9,7 @@ import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
+import threading
 import time
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -32,6 +34,7 @@ from .tunnel import NgrokTunnel, local_tunnel_target
 from .transform import (
     RECOVERY_NOTICE_CONTENT,
     prepare_upstream_request,
+    request_fingerprint,
     rewrite_response_body,
 )
 
@@ -46,10 +49,43 @@ class ProxyResponseResult:
     usage: dict[str, Any] | None = None
 
 
+class InFlightTracker:
+    """Prevents duplicate upstream requests from retry storms.
+
+    Tracks in-flight request fingerprints so identical retries
+    can be rejected with 429 before they burn additional credits.
+    """
+
+    def __init__(self, max_age_seconds: float = 300.0) -> None:
+        self._lock = threading.Lock()
+        self._in_flight: dict[str, float] = {}
+        self._max_age = max_age_seconds
+
+    def acquire(self, fingerprint: str) -> bool:
+        """Try to register a fingerprint. Returns False if already in-flight."""
+        with self._lock:
+            self._cleanup_expired()
+            if fingerprint in self._in_flight:
+                return False
+            self._in_flight[fingerprint] = time.monotonic()
+            return True
+
+    def release(self, fingerprint: str) -> None:
+        with self._lock:
+            self._in_flight.pop(fingerprint, None)
+
+    def _cleanup_expired(self) -> None:
+        now = time.monotonic()
+        expired = [k for k, t in self._in_flight.items() if now - t > self._max_age]
+        for k in expired:
+            self._in_flight.pop(k, None)
+
+
 class DeepSeekProxyServer(ThreadingHTTPServer):
     config: ProxyConfig
     reasoning_store: ReasoningStore
     trace_writer: TraceWriter | None
+    in_flight_tracker: InFlightTracker | None
 
 
 class DeepSeekProxyHandler(BaseHTTPRequestHandler):
@@ -66,6 +102,10 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
     @property
     def trace_writer(self) -> TraceWriter | None:
         return getattr(self.server, "trace_writer", None)
+
+    @property
+    def in_flight_tracker(self) -> InFlightTracker | None:
+        return getattr(self.server, "in_flight_tracker", None)
 
     def log_message(self, fmt: str, *args: Any) -> None:
         return
@@ -200,6 +240,37 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
             self._finish_trace(trace, "rejected", http_status=409)
             return
 
+        # --- Dedup: reject duplicate in-flight requests ---
+        dedup_fingerprint: str | None = None
+        if self.in_flight_tracker is not None:
+            dedup_fingerprint = request_fingerprint(
+                prepared.payload, cursor_authorization
+            )
+            if not self.in_flight_tracker.acquire(dedup_fingerprint):
+                LOG.info(
+                    "rejected duplicate in-flight request fingerprint=%s",
+                    dedup_fingerprint,
+                )
+                retry_after = int(self.config.heartbeat_interval * 2)
+                self._send_json(
+                    429,
+                    {
+                        "error": {
+                            "message": (
+                                "A request with this conversation context is "
+                                "already in progress. Retry after the current "
+                                "response completes."
+                            ),
+                            "type": "duplicate_request",
+                            "code": "duplicate_request",
+                        }
+                    },
+                    headers=[("Retry-After", str(retry_after))],
+                    trace=trace,
+                )
+                self._finish_trace(trace, "rejected_duplicate", http_status=429)
+                return
+
         if self.config.verbose:
             LOG.info(
                 (
@@ -239,102 +310,183 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
 
         if self.config.verbose:
             log_send_summary(prepared)
+
+        is_streaming = bool(prepared.payload.get("stream"))
         spinner = TerminalSpinner(
-            enabled=bool(prepared.payload.get("stream")) and not self.config.verbose,
+            enabled=is_streaming and not self.config.verbose,
             text="└ {frame}",
         ).start()
 
+        # --- Early SSE headers + heartbeat for streaming requests ---
+        write_lock: threading.Lock | None = None
+        heartbeat_stop: threading.Event | None = None
+        heartbeat_thread: threading.Thread | None = None
+        headers_already_sent = False
+        if is_streaming:
+            sent_headers = self._send_response_headers(
+                200,
+                [
+                    ("Content-Type", "text/event-stream"),
+                    ("Cache-Control", "no-cache"),
+                    ("Connection", "close"),
+                ],
+                "sending early streaming response headers",
+            )
+            if not sent_headers:
+                self._finish_trace(
+                    trace,
+                    "client_disconnected",
+                    http_status=0,
+                    stream=True,
+                )
+                if dedup_fingerprint is not None and self.in_flight_tracker is not None:
+                    self.in_flight_tracker.release(dedup_fingerprint)
+                return
+            self.close_connection = True
+            headers_already_sent = True
+            write_lock = threading.Lock()
+            heartbeat_stop = threading.Event()
+            heartbeat_thread = threading.Thread(
+                target=self._heartbeat_loop,
+                args=(write_lock, heartbeat_stop, started),
+                daemon=True,
+            )
+            heartbeat_thread.start()
+
+        response: Any = None
+        upstream_error_raised = False
         try:
             if self.config.verbose:
                 LOG.info("forwarding to %s", upstream_url)
             response = urlopen(request, timeout=self.config.request_timeout)
         except HTTPError as exc:
+            upstream_error_raised = True
             spinner.stop()
             LOG.warning(
                 "request failed upstream_status=%s stream=%s elapsed_ms=%s",
                 exc.code,
-                bool(prepared.payload.get("stream")),
+                is_streaming,
                 elapsed_ms(started),
             )
-            self._send_upstream_error(exc, trace=trace)
+            if is_streaming:
+                self._send_sse_error(
+                    exc.code,
+                    {"error": {"message": f"Upstream returned status {exc.code}"}},
+                )
+            else:
+                self._send_upstream_error(exc, trace=trace)
             self._finish_trace(
                 trace,
                 "upstream_error",
                 http_status=exc.code,
-                stream=bool(prepared.payload.get("stream")),
+                stream=is_streaming,
             )
             return
         except URLError as exc:
+            upstream_error_raised = True
             spinner.stop()
             LOG.warning(
                 "upstream request failed elapsed_ms=%s reason=%s",
                 elapsed_ms(started),
                 exc.reason,
             )
-            self._send_json(
-                502,
-                {"error": {"message": f"Upstream request failed: {exc.reason}"}},
-                trace=trace,
-            )
+            if is_streaming:
+                self._send_sse_error(
+                    502,
+                    {
+                        "error": {
+                            "message": f"Upstream request failed: {exc.reason}"
+                        }
+                    },
+                )
+            else:
+                self._send_json(
+                    502,
+                    {"error": {"message": f"Upstream request failed: {exc.reason}"}},
+                    trace=trace,
+                )
             self._finish_trace(trace, "upstream_error", http_status=502)
             return
         except Exception:
+            upstream_error_raised = True
             spinner.stop()
             raise
+        finally:
+            if upstream_error_raised:
+                if heartbeat_stop is not None:
+                    heartbeat_stop.set()
+                if heartbeat_thread is not None:
+                    heartbeat_thread.join(timeout=2.0)
+                if dedup_fingerprint is not None and self.in_flight_tracker is not None:
+                    self.in_flight_tracker.release(dedup_fingerprint)
+
+        if response is None:
+            return
+
+        # Stop heartbeat now that upstream has responded
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=2.0)
 
         try:
-            with response:
-                upstream_status = getattr(response, "status", 200)
-                if self.config.verbose:
-                    LOG.info(
-                        "upstream response status=%s stream=%s elapsed_ms=%s",
-                        upstream_status,
-                        bool(prepared.payload.get("stream")),
-                        elapsed_ms(started),
-                    )
-                if prepared.payload.get("stream"):
-                    sent_response = self._proxy_streaming_response(
-                        response,
-                        prepared.original_model,
-                        prepared.payload["messages"],
-                        prepared.cache_namespace,
-                        prepared.recovery_notice,
-                        trace=trace,
-                        record_response_scope=prepared.record_response_scope,
-                        record_response_messages=prepared.record_response_messages,
-                        record_response_contexts=prepared.record_response_contexts,
-                    )
-                else:
-                    sent_response = self._proxy_regular_response(
-                        response,
-                        prepared.original_model,
-                        prepared.payload["messages"],
-                        prepared.cache_namespace,
-                        prepared.recovery_notice,
-                        trace=trace,
-                        record_response_scope=prepared.record_response_scope,
-                        record_response_messages=prepared.record_response_messages,
-                        record_response_contexts=prepared.record_response_contexts,
-                    )
-                if not sent_response.sent:
+            with write_lock or nullcontext():
+                with response:
+                    upstream_status = getattr(response, "status", 200)
+                    if self.config.verbose:
+                        LOG.info(
+                            "upstream response status=%s stream=%s elapsed_ms=%s",
+                            upstream_status,
+                            is_streaming,
+                            elapsed_ms(started),
+                        )
+                    if is_streaming:
+                        sent_response = self._proxy_streaming_response(
+                            response,
+                            prepared.original_model,
+                            prepared.payload["messages"],
+                            prepared.cache_namespace,
+                            prepared.recovery_notice,
+                            trace=trace,
+                            record_response_scope=prepared.record_response_scope,
+                            record_response_messages=prepared.record_response_messages,
+                            record_response_contexts=prepared.record_response_contexts,
+                            headers_already_sent=headers_already_sent,
+                            write_lock=write_lock,
+                        )
+                    else:
+                        sent_response = self._proxy_regular_response(
+                            response,
+                            prepared.original_model,
+                            prepared.payload["messages"],
+                            prepared.cache_namespace,
+                            prepared.recovery_notice,
+                            trace=trace,
+                            record_response_scope=prepared.record_response_scope,
+                            record_response_messages=prepared.record_response_messages,
+                            record_response_contexts=prepared.record_response_contexts,
+                        )
+                    if not sent_response.sent:
+                        spinner.stop()
+                        self._finish_trace(
+                            trace,
+                            "client_disconnected",
+                            http_status=upstream_status,
+                            stream=is_streaming,
+                        )
+                        return
                     spinner.stop()
+                    log_stats_summary(sent_response.usage)
                     self._finish_trace(
                         trace,
-                        "client_disconnected",
+                        "completed",
                         http_status=upstream_status,
-                        stream=bool(prepared.payload.get("stream")),
+                        stream=is_streaming,
                     )
-                    return
-                spinner.stop()
-                log_stats_summary(sent_response.usage)
-                self._finish_trace(
-                    trace,
-                    "completed",
-                    http_status=upstream_status,
-                    stream=bool(prepared.payload.get("stream")),
-                )
         finally:
             spinner.stop()
+            if dedup_fingerprint is not None and self.in_flight_tracker is not None:
+                self.in_flight_tracker.release(dedup_fingerprint)
 
     def _start_trace(self, request_path: str) -> TraceRequest | None:
         writer = self.trace_writer
@@ -388,26 +540,27 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
         status: int,
         payload: dict[str, Any],
         *,
+        headers: list[tuple[str, str]] | None = None,
         trace: TraceRequest | None = None,
     ) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
             "utf-8"
         )
+        response_headers = [
+            ("Content-Type", "application/json"),
+            ("Content-Length", str(len(body))),
+        ]
+        if headers:
+            response_headers.extend(headers)
         if trace is not None:
             trace.record_cursor_response(
                 status=status,
-                headers={
-                    "Content-Type": "application/json",
-                    "Content-Length": str(len(body)),
-                },
+                headers=dict(response_headers),
                 body=body,
             )
         sent_headers = self._send_response_headers(
             status,
-            [
-                ("Content-Type", "application/json"),
-                ("Content-Length", str(len(body))),
-            ],
+            response_headers,
             "sending JSON response headers",
         )
         if sent_headers:
@@ -426,7 +579,7 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
                 self.send_header(name, value)
             self.end_headers()
         except (BrokenPipeError, ConnectionError) as exc:
-            LOG.warning("client disconnected while %s: %s", disconnect_context, exc)
+            self._log_broken_pipe(disconnect_context, exc)
             return False
         return True
 
@@ -442,9 +595,40 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
             if flush:
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionError) as exc:
-            LOG.warning("client disconnected while %s: %s", disconnect_context, exc)
+            self._log_broken_pipe(disconnect_context, exc)
             return False
         return True
+
+    def _log_broken_pipe(self, disconnect_context: str, exc: BaseException) -> None:
+        """Log BrokenPipe at WARNING once per context, then at DEBUG."""
+        now = time.monotonic()
+        if not hasattr(self, "_bp_log_times"):
+            self._bp_log_times: dict[str, float] = {}
+        last = self._bp_log_times.get(disconnect_context, 0.0)
+        if now - last < 2.0:
+            LOG.debug("client disconnected while %s: %s", disconnect_context, exc)
+        else:
+            LOG.warning("client disconnected while %s: %s", disconnect_context, exc)
+        self._bp_log_times[disconnect_context] = now
+
+    def _heartbeat_loop(
+        self,
+        write_lock: threading.Lock,
+        stop_event: threading.Event,
+        started: float,
+    ) -> None:
+        """Send SSE keepalive comments to prevent Cursor idle-disconnect."""
+        interval = self.config.heartbeat_interval
+        keepalive = b": keepalive\n\n"
+        while not stop_event.wait(timeout=interval):
+            with write_lock:
+                try:
+                    self.wfile.write(keepalive)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionError):
+                    return
+            elapsed = time.monotonic() - started
+            LOG.info("heartbeat sent (elapsed=%.1fs)", elapsed)
 
     def _send_models(self) -> None:
         created = int(time.time())
@@ -560,6 +744,24 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
         if sent_headers:
             self._write_to_client(body, "sending upstream error body")
 
+    def _send_sse_error(self, status: int, payload: dict[str, Any]) -> None:
+        """Send an error as SSE events after early SSE headers were already sent."""
+        error_line = (
+            b"data: "
+            + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            )
+            + b"\n\n"
+        )
+        done_line = b"data: [DONE]\n\n"
+        try:
+            self.wfile.write(error_line)
+            self.wfile.flush()
+            self.wfile.write(done_line)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionError) as exc:
+            LOG.warning("client disconnected while sending SSE error: %s", exc)
+
     def _proxy_regular_response(
         self,
         response: Any,
@@ -642,6 +844,9 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
         record_response_scope: str | None = None,
         record_response_messages: list[dict[str, Any]] | None = None,
         record_response_contexts: list[tuple[str, list[dict[str, Any]]]] | None = None,
+        *,
+        headers_already_sent: bool = False,
+        write_lock: threading.Lock | None = None,
     ) -> ProxyResponseResult:
         if trace is not None:
             trace.record_upstream_response(
@@ -649,26 +854,28 @@ class DeepSeekProxyHandler(BaseHTTPRequestHandler):
                 headers=response_headers(response),
                 stream=True,
             )
-            trace.record_cursor_response(
-                status=getattr(response, "status", 200),
-                headers={
-                    "Content-Type": "text/event-stream",
-                    "Cache-Control": "no-cache",
-                    "Connection": "close",
-                },
+            if not headers_already_sent:
+                trace.record_cursor_response(
+                    status=getattr(response, "status", 200),
+                    headers={
+                        "Content-Type": "text/event-stream",
+                        "Cache-Control": "no-cache",
+                        "Connection": "close",
+                    },
+                )
+        if not headers_already_sent:
+            sent_headers = self._send_response_headers(
+                getattr(response, "status", 200),
+                [
+                    ("Content-Type", "text/event-stream"),
+                    ("Cache-Control", "no-cache"),
+                    ("Connection", "close"),
+                ],
+                "sending streaming response headers",
             )
-        sent_headers = self._send_response_headers(
-            getattr(response, "status", 200),
-            [
-                ("Content-Type", "text/event-stream"),
-                ("Cache-Control", "no-cache"),
-                ("Connection", "close"),
-            ],
-            "sending streaming response headers",
-        )
-        if not sent_headers:
-            return ProxyResponseResult(False)
-        self.close_connection = True
+            if not sent_headers:
+                return ProxyResponseResult(False)
+            self.close_connection = True
 
         accumulator = StreamAccumulator()
         usage: dict[str, Any] | None = None
@@ -949,6 +1156,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--request-timeout",
         type=float,
         help="Upstream request timeout in seconds, default from config or 300",
+    )
+    parser.add_argument(
+        "--heartbeat-interval",
+        type=float,
+        help="SSE keepalive heartbeat interval in seconds, default from config or 15",
+    )
+    parser.add_argument(
+        "--retry-dedup",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reject duplicate in-flight requests with 429 to prevent retry storms",
+    )
+    parser.add_argument(
+        "--retry-dedup-max-age",
+        type=float,
+        help="Seconds before stale in-flight entries are auto-cleaned, default from config or 300",
     )
     parser.add_argument(
         "--max-request-body-bytes",
@@ -1283,6 +1506,12 @@ def main(argv: list[str] | None = None) -> int:
         updates["cors"] = args.cors
     if args.request_timeout is not None:
         updates["request_timeout"] = args.request_timeout
+    if args.heartbeat_interval is not None:
+        updates["heartbeat_interval"] = args.heartbeat_interval
+    if args.retry_dedup is not None:
+        updates["retry_dedup"] = args.retry_dedup
+    if args.retry_dedup_max_age is not None:
+        updates["retry_dedup_max_age"] = args.retry_dedup_max_age
     if args.max_request_body_bytes is not None:
         updates["max_request_body_bytes"] = args.max_request_body_bytes
     if args.reasoning_cache_max_age_seconds is not None:
@@ -1320,6 +1549,11 @@ def main(argv: list[str] | None = None) -> int:
     server.config = config
     server.reasoning_store = store
     server.trace_writer = trace_writer
+    server.in_flight_tracker = (
+        InFlightTracker(max_age_seconds=config.retry_dedup_max_age)
+        if config.retry_dedup
+        else None
+    )
 
     tunnel: NgrokTunnel | None = None
     public_url: str | None = None

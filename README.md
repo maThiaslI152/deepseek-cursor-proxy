@@ -12,6 +12,32 @@ This proxy can also help **other applications and coding agents** beyond Cursor 
 - ✅ Starts an ngrok tunnel so Cursor can reach the local proxy through a public HTTPS URL.
 - ✅ Provides other compatibility fixes to make DeepSeek models run well in Cursor.
 
+## Fixes in This Fork
+
+This fork adds improvements for streaming reliability, credit efficiency, and performance:
+
+### Streaming & Retry Fixes
+
+- **SSE Keepalive Heartbeats:** When DeepSeek's thinking phase takes 30-120+ seconds (e.g., 270+ messages with `effort=high`), the proxy now sends SSE keepalive comments (`: keepalive`) every 15 seconds to keep Cursor connected. Without this, Cursor's HTTP client would time out from the silence and disconnect with `[Errno 32] Broken pipe`, triggering a retry loop.
+
+- **Retry Storm Dedup:** If Cursor retries an identical request while one is already in-flight, the proxy returns `429 Too Many Requests` with a `Retry-After` header instead of starting a duplicate upstream call. This prevents burning DeepSeek credits on repeated attempts.
+
+- **BrokenPipe Log Rate-Limiting:** Repeated `client disconnected` warnings are downgraded from `WARNING` to `DEBUG` after the first occurrence in a 2-second window, reducing console noise during retry storms.
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `heartbeat_interval` | `15.0` | Seconds between SSE keepalive heartbeats |
+| `retry_dedup` | `true` | Reject duplicate in-flight requests with 429 |
+| `retry_dedup_max_age` | `300.0` | Seconds before stale in-flight entries auto-clean |
+
+### Performance Fixes
+
+- **SQLite CPU Burn:** The reasoning cache previously committed and pruned on every individual `put()` call. Now all inserts are batched into a single atomic commit+prune, eliminating wasteful per-row `COMMIT` and pruning work. SQLite PRAGMAs (`WAL` journaling, `NORMAL` synchronous, 256 MB mmap) were also added to reduce I/O overhead and improve throughput.
+
+- **O(n²) Scope Hashing Eliminated:** `conversation_scope()` was previously recomputed from the entire conversation prefix for every message, making normalization O(n²) in message count. The scope is now computed once and incrementally updated, reducing it to O(n). Additionally, messages in `prepare_upstream_request()` skip redundant normalization since they are already pre-normalized.
+
+See `docs/fix-streaming-disconnect.md` for details, and `docs/ARCHITECTURE.md` for architecture documentation.
+
 ## Why This Exists
 
 This repository fixes the following Cursor + DeepSeek tool-call error with thinking mode enabled:

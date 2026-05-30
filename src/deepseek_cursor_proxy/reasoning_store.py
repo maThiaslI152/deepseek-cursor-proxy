@@ -197,6 +197,10 @@ class ReasoningStore:
         self._conn = sqlite3.connect(
             self.reasoning_content_path, check_same_thread=False
         )
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA cache_size=-8000")
+        self._conn.execute("PRAGMA mmap_size=268435456")
         if isinstance(self.reasoning_content_path, Path):
             self.reasoning_content_path.chmod(0o600)
         self._conn.execute(
@@ -208,6 +212,10 @@ class ReasoningStore:
                 created_at REAL NOT NULL
             )
             """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_reasoning_cache_created_at "
+            "ON reasoning_cache(created_at)"
         )
         self._conn.commit()
         self.prune()
@@ -232,6 +240,10 @@ class ReasoningStore:
                 """,
                 (key, reasoning, message_json, time.time()),
             )
+
+    def commit(self) -> None:
+        """Commit and prune the current transaction."""
+        with self._lock:
             self._prune_locked()
             self._conn.commit()
 
@@ -266,6 +278,7 @@ class ReasoningStore:
         keys = list(dict.fromkeys(keys))
         for key in keys:
             self.put(key, reasoning, message)
+        self.commit()
         return len(keys)
 
     def lookup_for_message(
@@ -302,6 +315,7 @@ class ReasoningStore:
         message_with_reasoning["reasoning_content"] = reasoning
         for key in dict.fromkeys(keys):
             self.put(key, reasoning, message_with_reasoning)
+        self.commit()
         return len(keys)
 
     def clear(self) -> int:

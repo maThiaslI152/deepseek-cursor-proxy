@@ -22,10 +22,13 @@ DEFAULT_UPSTREAM_MODEL = "deepseek-v4-pro"
 DEFAULT_THINKING = "enabled"
 DEFAULT_REASONING_EFFORT = "max"
 DEFAULT_DISPLAY_REASONING = True
-DEFAULT_COLLAPSIBLE_REASONING = True
+DEFAULT_COLLAPSIBLE_REASONING = False
 DEFAULT_NGROK = True
 DEFAULT_VERBOSE = False
 DEFAULT_REQUEST_TIMEOUT = 300.0
+DEFAULT_HEARTBEAT_INTERVAL = 15.0
+DEFAULT_RETRY_DEDUP = True
+DEFAULT_RETRY_DEDUP_MAX_AGE = 300.0
 DEFAULT_MAX_REQUEST_BODY_BYTES = 20 * 1024 * 1024
 DEFAULT_CORS = False
 DEFAULT_MISSING_REASONING_STRATEGY = "recover"
@@ -200,6 +203,9 @@ class ProxyConfig:
     thinking: str = DEFAULT_THINKING
     reasoning_effort: str = DEFAULT_REASONING_EFFORT
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
+    heartbeat_interval: float = DEFAULT_HEARTBEAT_INTERVAL
+    retry_dedup: bool = DEFAULT_RETRY_DEDUP
+    retry_dedup_max_age: float = DEFAULT_RETRY_DEDUP_MAX_AGE
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
     reasoning_content_path: Path = field(default_factory=default_reasoning_content_path)
     missing_reasoning_strategy: str = DEFAULT_MISSING_REASONING_STRATEGY
@@ -246,6 +252,18 @@ class ProxyConfig:
             request_timeout=as_float(
                 setting_value(settings, "request_timeout"),
                 DEFAULT_REQUEST_TIMEOUT,
+            ),
+            heartbeat_interval=as_float(
+                setting_value(settings, "heartbeat_interval"),
+                DEFAULT_HEARTBEAT_INTERVAL,
+            ),
+            retry_dedup=as_bool(
+                setting_value(settings, "retry_dedup"),
+                DEFAULT_RETRY_DEDUP,
+            ),
+            retry_dedup_max_age=as_float(
+                setting_value(settings, "retry_dedup_max_age"),
+                DEFAULT_RETRY_DEDUP_MAX_AGE,
             ),
             max_request_body_bytes=as_int(
                 setting_value(settings, "max_request_body_bytes"),
